@@ -11,6 +11,7 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import "./style.css";
+import { Landing, ModelPage, type ModelInfo } from "./Landing";
 import "@fontsource/dm-sans/400.css";
 import "@fontsource/dm-sans/500.css";
 import "@fontsource/dm-sans/600.css";
@@ -33,6 +34,16 @@ const sample =
   "I wanted to reach out to let you know that we have made some changes to the project timeline. The first draft will be ready on 12 December, and we would really appreciate it if you could share your feedback by 15 December. This will help us keep things moving forward.";
 
 function App() {
+  const [view, setView] = useState<"home" | "studio" | "models">("home");
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [model, setModel] = useState("qwen3-baseline");
+  const [editing, setEditing] = useState(false);
+  const [selection, setSelection] = useState<{
+    start: number;
+    end: number;
+    snapshot: string;
+  } | null>(null);
+  const [alternative, setAlternative] = useState<Result | null>(null);
   const [text, setText] = useState("");
   const [tone, setTone] = useState("natural");
   const [strength, setStrength] = useState("medium");
@@ -60,8 +71,21 @@ function App() {
         .catch(() => {
           if (active) setHealth(null);
         });
+    const refreshModels = () =>
+      fetch("/api/models")
+        .then((r) => (r.ok ? r.json() : Promise.reject()))
+        .then((data) => {
+          if (active) setModels(data.models);
+        })
+        .catch(() => {
+          if (active) setModels([]);
+        });
     refresh();
-    const timer = window.setInterval(refresh, 10000);
+    refreshModels();
+    const timer = window.setInterval(() => {
+      refresh();
+      refreshModels();
+    }, 10000);
     const listener = (event: Event) => {
       event.preventDefault();
       setInstall(event as InstallEvent);
@@ -83,7 +107,7 @@ function App() {
       const response = await fetch("/api/rewrite", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: submitted, tone, strength }),
+        body: JSON.stringify({ text: submitted, tone, strength, model }),
         signal: AbortSignal.timeout(250000),
       });
       const data = await response.json();
@@ -128,6 +152,58 @@ function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     setNotice("Rewrite downloaded.");
   }
+  async function refineSelection() {
+    if (!selection || !result) return;
+    setBusy(true);
+    setError("");
+    setAlternative(null);
+    try {
+      const response = await fetch("/api/rewrite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: selection.snapshot.slice(selection.start, selection.end),
+          tone,
+          strength,
+          model,
+        }),
+        signal: AbortSignal.timeout(250000),
+      });
+      const data = await response.json();
+      if (!response.ok)
+        throw Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : "The selection could not be rewritten.",
+        );
+      setAlternative(data);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Connection failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  function applyAlternative() {
+    if (!result || !selection || !alternative) return;
+    if (result.text !== selection.snapshot) {
+      setError("The draft changed. Select the passage again.");
+      setAlternative(null);
+      return;
+    }
+    setResult({
+      ...result,
+      text:
+        result.text.slice(0, selection.start) +
+        alternative.text +
+        result.text.slice(selection.end),
+      warnings: [...new Set([...result.warnings, ...alternative.warnings])],
+    });
+    setSelection(null);
+    setAlternative(null);
+  }
+  if (view === "home") return <Landing open={setView} />;
+  if (view === "models")
+    return <ModelPage models={models} open={() => setView("studio")} />;
   return (
     <div className="app">
       <aside>
@@ -138,9 +214,15 @@ function App() {
           clearline<span className="brand-dot">.</span>
         </a>
         <div className="workspace-label">YOUR WORKSPACE</div>
-        <div className="nav-active">
+        <button className="nav-active" onClick={() => setView("studio")}>
           <PanelLeft size={19} /> Writing studio
-        </div>
+        </button>
+        <button className="nav-secondary" onClick={() => setView("models")}>
+          Models & training
+        </button>
+        <button className="nav-secondary" onClick={() => setView("home")}>
+          Home
+        </button>
         <div className="sidebar-note">
           <span className="small-title">A little more you.</span>
           <p>Give your ideas the clarity they deserve.</p>
@@ -162,6 +244,7 @@ function App() {
         <header>
           <span>Writing studio</span>
           <div className="header-right">
+            <button onClick={() => setView("models")}>Models</button>
             {install && (
               <button
                 onClick={async () => {
@@ -191,6 +274,26 @@ function App() {
             </span>
           </div>
           <section className="controls" aria-label="Rewrite settings">
+            <div className="tone-control">
+              <label htmlFor="model">Model</label>
+              <select
+                id="model"
+                value={model}
+                disabled={busy}
+                onChange={(e) => setModel(e.target.value)}
+              >
+                {models.length ? (
+                  models.map((m) => (
+                    <option key={m.id} value={m.id} disabled={!m.available}>
+                      {m.name}
+                      {m.available ? "" : " · unavailable"}
+                    </option>
+                  ))
+                ) : (
+                  <option value="qwen3-baseline">Waiting for backend</option>
+                )}
+              </select>
+            </div>
             <div className="tone-control">
               <label htmlFor="tone">Tone</label>
               <select
@@ -265,6 +368,16 @@ function App() {
             <div className="editor-panel output">
               <div className="panel-heading">
                 <h2>Your rewrite</h2>
+                <button
+                  className="text-button"
+                  disabled={!result}
+                  onClick={() => {
+                    setEditing(!editing);
+                    setCompare(false);
+                  }}
+                >
+                  {editing ? "Done editing" : "Edit result"}
+                </button>
                 <label className="toggle">
                   <input
                     type="checkbox"
@@ -274,7 +387,29 @@ function App() {
                   Show changes
                 </label>
               </div>
-              {result ? (
+              {result && editing ? (
+                <textarea
+                  aria-label="Edit rewrite"
+                  disabled={busy}
+                  value={result.text}
+                  onSelect={(e) => {
+                    const target = e.currentTarget;
+                    if (target.selectionEnd > target.selectionStart) {
+                      setSelection({
+                        start: target.selectionStart,
+                        end: target.selectionEnd,
+                        snapshot: target.value,
+                      });
+                      setAlternative(null);
+                    }
+                  }}
+                  onChange={(e) => {
+                    setResult({ ...result, text: e.target.value });
+                    setSelection(null);
+                    setAlternative(null);
+                  }}
+                />
+              ) : result ? (
                 <div
                   className="rewrite-text"
                   tabIndex={0}
@@ -339,6 +474,34 @@ function App() {
               </div>
             </div>
           </section>
+          {editing && result && (
+            <section className="selection-tools">
+              <p>
+                Select a sentence or passage in your rewrite to request another
+                version.
+              </p>
+              <button
+                disabled={!selection || busy || !health?.available}
+                onClick={refineSelection}
+              >
+                Rewrite selected passage
+              </button>
+              {alternative && (
+                <div className="alternative">
+                  <p>{alternative.text}</p>
+                  {alternative.warnings.map((w) => (
+                    <p key={w} className="alert">
+                      {w}
+                    </p>
+                  ))}
+                  <button onClick={applyAlternative}>Use this version</button>
+                  <button onClick={() => setAlternative(null)}>
+                    Keep current version
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
           <div className="generate-row">
             <span>
               <Check size={16} /> Meaning comes first. Review every rewrite.
@@ -348,6 +511,7 @@ function App() {
               disabled={
                 busy ||
                 !health?.available ||
+                !models.some((m) => m.id === model && m.available) ||
                 health?.busy ||
                 !words ||
                 words > limit

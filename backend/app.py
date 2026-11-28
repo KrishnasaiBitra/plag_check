@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from backend.provider import LocalProvider
 from backend.checks import protected_changes
+from backend.models import BASE_ID, CUSTOM_ID, catalog
 
 load_dotenv()
 app = FastAPI(title='Clearline local API')
@@ -20,12 +21,19 @@ class Draft(BaseModel):
     text: str = Field(min_length=1,max_length=4000)
     tone: Literal['natural','professional','friendly','concise'] = 'natural'
     strength: Literal['light','medium','strong'] = 'medium'
+    model: Literal['qwen3-baseline', 'clearline-v1'] = BASE_ID
+
+@app.get('/api/models')
+def models():
+    return {'models': catalog(provider)}
 
 @app.middleware('http')
 async def local_requests(request: Request, call_next):
     if request.url.path.startswith('/api'):
         origin = request.headers.get('origin')
-        if origin and origin not in {'http://127.0.0.1:8000','http://localhost:8000','http://127.0.0.1:5173','http://localhost:5173'}:
+        allowed_origins = {'http://127.0.0.1:8000','http://localhost:8000','http://127.0.0.1:5173','http://localhost:5173'}
+        allowed_origins.update(filter(None, os.getenv('ALLOWED_ORIGINS', '').split(',')))
+        if origin and origin not in allowed_origins:
             return JSONResponse({'detail':'Origin is not allowed.'},status_code=403)
         if request.method == 'POST':
             body = await request.body()
@@ -39,7 +47,7 @@ async def local_requests(request: Request, call_next):
 @app.get('/api/health')
 def health():
     return {'available':provider.available(), 'loaded':provider.model is not None,
-            'busy':job is not None and not job.done(), 'model':'Qwen3-0.6B · BF16 · CPU',
+            'busy':job is not None and not job.done(), 'model':f"Qwen3-0.6B · {os.getenv('MODEL_PRECISION', 'bf16').upper()} · {os.getenv('MODEL_DEVICE', 'cpu').upper()}",
             'max_words':MAX_WORDS, 'reason':provider.runtime_error}
 
 @app.post('/api/rewrite')
@@ -53,7 +61,10 @@ async def rewrite(draft: Draft):
         raise HTTPException(503,provider.runtime_error or 'Local model is unavailable. Run scripts/download_model.py, then retry.')
     if job is not None and not job.done():
         raise HTTPException(409,'A rewrite is still running. Wait for it to finish.')
-    job = asyncio.create_task(asyncio.to_thread(provider.rewrite,draft.text,draft.tone,draft.strength))
+    selected = next(item for item in catalog(provider) if item['id'] == draft.model)
+    if not selected['available']:
+        raise HTTPException(503, selected['reason'])
+    job = asyncio.create_task(asyncio.to_thread(provider.rewrite,draft.text,draft.tone,draft.strength,draft.model))
     # Consume exceptions even if the client disconnects or the outer timeout fires.
     job.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
     try:
